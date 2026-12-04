@@ -193,6 +193,14 @@ class DefaultStager(AsyncStager):
 
         self._staging_future: Future[STATE_DICT_TYPE] | None = None
 
+    @property
+    def _preserves_checkpointable_tensor_layouts(self) -> bool:
+        # The built-in tensor offloader copies tensor attributes along with storage.
+        return (
+            type(self) is DefaultStager
+            and type(self._state_dict_stager) is StateDictStager
+        )
+
     def stage(
         self,
         state_dict: STATE_DICT_TYPE,
@@ -340,6 +348,8 @@ class _ReplicationStager(AsyncStager):
     """
 
     _synchronize_after_execute: bool = False
+    # PGTransport returns the sending rank's shard coordinates.
+    _preserves_checkpointable_tensor_layouts = True
 
     def __init__(
         self,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable, TypeGuard
 
 import torch
@@ -40,6 +41,27 @@ class CheckpointableTensor(Protocol):
 
 def _is_checkpointable_tensor(obj: object) -> TypeGuard[CheckpointableTensor]:
     return isinstance(obj, torch.Tensor) and isinstance(obj, CheckpointableTensor)
+
+
+@dataclass
+class _CheckpointableTensorLayout:
+    """The per-view checkpoint coordinates that travel with a tensor's data."""
+
+    global_shape: tuple[int, ...]
+    global_offsets: tuple[tuple[int, ...], ...]
+    local_offsets: tuple[tuple[int, ...], ...]
+    local_sizes: tuple[tuple[int, ...], ...]
+
+    @classmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> _CheckpointableTensorLayout | None:
+        if _is_checkpointable_tensor(tensor):
+            return cls(
+                tensor.global_shape,
+                tensor.global_offsets,
+                tensor.local_offsets,
+                tensor.local_sizes,
+            )
+        return None
 
 
 def _copy_checkpointable_tensor_metadata(

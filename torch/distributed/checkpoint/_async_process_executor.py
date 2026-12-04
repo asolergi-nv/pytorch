@@ -4,19 +4,26 @@ import faulthandler
 import gc
 import logging
 import os
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 from uuid import uuid4
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed import PrefixStore, TCPStore
 from torch.distributed.checkpoint._async_executor import _AsyncCheckpointExecutor
+from torch.distributed.checkpoint._traverse import OBJ_PATH
 from torch.distributed.checkpoint.logger import _dcp_method_logger, _init_logger
 from torch.distributed.checkpoint.metadata import Metadata, STATE_DICT_TYPE
 from torch.distributed.checkpoint.planner import SavePlanner
+from torch.distributed.checkpoint.protocol import (
+    _CheckpointableTensorLayout,
+    _copy_checkpointable_tensor_metadata,
+)
 from torch.distributed.checkpoint.storage import StorageWriter
 from torch.distributed.checkpoint.utils import _DistWrapper
 from torch.distributed.elastic.agent.server.api import _get_fq_hostname
@@ -43,10 +50,39 @@ class _CheckpointRequestIdentifier:
         self.uuid = str(uuid4())
 
 
+def _iter_tensor_layouts(
+    value: Any,
+    fallback: dict[OBJ_PATH, _CheckpointableTensorLayout] | None = None,
+    path: OBJ_PATH = (),
+    ancestors: tuple[int, ...] = (),
+) -> Iterator[tuple[OBJ_PATH, _CheckpointableTensorLayout]]:
+    children: Iterable[tuple[str | int, Any]]
+    if isinstance(value, Mapping):
+        children = value.items()
+    elif isinstance(value, (list, tuple)):
+        children = enumerate(value)
+    else:
+        if isinstance(value, torch.Tensor):
+            layout = _CheckpointableTensorLayout.from_tensor(value)
+            if layout is None and fallback:
+                layout = fallback.get(path)
+            if layout is not None:
+                yield path, layout
+        return
+    # Pickled Python metadata can contain cycles. Aliased containers reached
+    # through distinct paths still need an entry for each path.
+    if id(value) in ancestors:
+        return
+    ancestors = (*ancestors, id(value))
+    for key, child in children:
+        yield from _iter_tensor_layouts(child, fallback, (*path, key), ancestors)
+
+
 @dataclass
 class _AsyncCheckpointRequest:
     staged_state_dict: STATE_DICT_TYPE
     checkpoint_request_id: _CheckpointRequestIdentifier
+    tensor_layouts: dict[OBJ_PATH, _CheckpointableTensorLayout]
     storage_writer: StorageWriter | None = None
     planner: SavePlanner | None = None
     no_dist: bool = False
@@ -187,6 +223,7 @@ class _AsyncCheckpointProcess:
         self,
         staged_state_dict: STATE_DICT_TYPE,
         *,
+        tensor_layouts: dict[OBJ_PATH, _CheckpointableTensorLayout],
         checkpoint_id: str | os.PathLike | None = None,
         storage_writer: StorageWriter | None = None,
         planner: SavePlanner | None = None,
@@ -199,6 +236,7 @@ class _AsyncCheckpointProcess:
         async_cp_request = _AsyncCheckpointRequest(
             staged_state_dict=staged_state_dict,
             checkpoint_request_id=checkpoint_request_id,
+            tensor_layouts=tensor_layouts,
             storage_writer=storage_writer,
             planner=planner,
             no_dist=no_dist,
@@ -319,6 +357,13 @@ class _AsyncCheckpointProcess:
                 )
 
                 try:
+                    # Multiprocessing rebuilds tensors from shared storage without
+                    # their Python attributes. Restore each view's layout for DCP.
+                    for path, layout in obj.tensor_layouts.items():
+                        tensor: Any = obj.staged_state_dict
+                        for key in path:
+                            tensor = tensor[key]
+                        _copy_checkpointable_tensor_metadata(layout, tensor)
                     response = _AsyncCheckpointProcess._execute_save(
                         obj.staged_state_dict,
                         checkpoint_request_id=obj.checkpoint_request_id,
@@ -369,11 +414,16 @@ _CHECKPOINT_PROCESS: _AsyncCheckpointProcess | None = None
 
 
 class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
-    def __init__(self) -> None:
+    def __init__(self, state_dict: STATE_DICT_TYPE | None = None) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1)
+        # Some stagers copy only tensor values. Capture the original layouts
+        # without keeping references to the training tensors.
+        self._tensor_layouts = (
+            dict(_iter_tensor_layouts(state_dict)) if state_dict is not None else None
+        )
 
-    @staticmethod
     def _execute_save_impl(
+        self,
         *,
         pg_init_info: _ProcessGroupInitInfo | None,
         staging_future_or_state_dict: Future[STATE_DICT_TYPE] | STATE_DICT_TYPE,
@@ -414,6 +464,9 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         )
         return _CHECKPOINT_PROCESS.save(
             staged_state_dict=staged_state_dict,
+            tensor_layouts=dict(
+                _iter_tensor_layouts(staged_state_dict, self._tensor_layouts)
+            ),
             checkpoint_id=checkpoint_id,
             storage_writer=storage_writer,
             planner=planner,

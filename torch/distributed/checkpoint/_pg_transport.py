@@ -15,6 +15,10 @@ from torch.distributed._shard.sharded_tensor import (
     ShardMetadata,
 )
 from torch.distributed._shard.sharded_tensor.metadata import ShardedTensorMetadata
+from torch.distributed.checkpoint.protocol import (
+    _CheckpointableTensorLayout,
+    _copy_checkpointable_tensor_metadata,
+)
 from torch.distributed.tensor import _DTensorSpec, DTensor
 from torch.utils._pytree import (
     KeyPath,
@@ -44,6 +48,7 @@ class _TensorMeta:
     storage_offset: int
     stride: tuple[int, ...]
     nbytes: int
+    checkpoint_layout: _CheckpointableTensorLayout | None = None
 
 
 @dataclass
@@ -114,6 +119,7 @@ def _prepare_tensor(tensor: torch.Tensor) -> tuple[torch.Tensor, _TensorMeta]:
             storage_offset=cast(int, tensor.storage_offset()),
             stride=tensor.stride(),
             nbytes=tensor.untyped_storage().nbytes(),
+            checkpoint_layout=_CheckpointableTensorLayout.from_tensor(tensor),
         ),
     )
 
@@ -329,12 +335,15 @@ class PGTransport:
             else:
                 works.append(work)
 
-            return torch.as_strided(
+            tensor = torch.as_strided(
                 t.view(v.dtype),
                 size=v.shape,
                 stride=v.stride,
                 storage_offset=v.storage_offset,
             )
+            if v.checkpoint_layout is not None:
+                _copy_checkpointable_tensor_metadata(v.checkpoint_layout, tensor)
+            return tensor
 
         values: list[object] = []
         for path, v in zip(meta.paths, meta.non_tensor_leaves):

@@ -48,8 +48,19 @@ from torch.distributed.checkpoint.planner_helpers import (
     _merge_delta_local_plans,
     create_read_items_for_chunk_list,
 )
+from torch.distributed.checkpoint.staging import (
+    _ReplicationStager,
+    DefaultStager,
+    StagingOptions,
+)
+from torch.distributed.checkpoint.state_dict_saver import (
+    AsyncCheckpointerType,
+    AsyncSaveResponse,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
@@ -103,6 +114,7 @@ def create_sharded_tensor(rank, world_size, shards_per_rank, shard_size=8):
     )
 
 
+@instantiate_parametrized_tests
 class TestCheckpointableTensorDistributed(DTensorTestBase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -166,6 +178,62 @@ class TestCheckpointableTensorDistributed(DTensorTestBase):
         self.assertEqual((self.world_size * shard_size,), loaded.global_shape)
         self.assertEqual(((start,),), loaded.global_offsets)
         self.assertEqual(expected, loaded)
+
+    @parametrize("stager_type", ["blocking", "default", "replication"])
+    @with_comms
+    @with_temp_dir
+    def test_process_async_save_reshard(self, stager_type):
+        rank, world_size = self.rank, self.world_size
+        # The two views share storage but describe different global tensors.
+        bucket = torch.tensor([-1, rank, -1, world_size + rank, 100 + rank])
+        weight, bias = bucket[:4], bucket[4:]
+        weight.global_shape = (2 * world_size,)
+        weight.global_offsets = ((rank,), (world_size + rank,))
+        weight.local_offsets = ((1,), (3,))
+        weight.local_sizes = ((1,), (1,))
+        bias.global_shape = (world_size,)
+        bias.global_offsets = ((rank,),)
+        bias.local_offsets = ((0,),)
+        bias.local_sizes = ((1,),)
+        state = {"model": {7: [{"proj.weight": weight, "bias": bias}]}}
+
+        stager = None
+        if stager_type == "replication":
+            stager = _ReplicationStager(dist.group.WORLD, storage_dir=self.temp_dir)
+        elif stager_type == "default":
+            stager = DefaultStager(
+                StagingOptions(
+                    use_pinned_memory=False,
+                    use_shared_memory=True,
+                    use_async_staging=True,
+                    use_non_blocking_copy=False,
+                )
+            )
+        if stager is not None:
+            self.addCleanup(stager.close)
+        response = dcp.async_save(
+            state,
+            storage_writer=dcp.FileSystemWriter(self.temp_dir),
+            async_checkpointer_type=AsyncCheckpointerType.PROCESS,
+            async_stager=stager,
+        )
+        if isinstance(response, AsyncSaveResponse):
+            response = response.upload_completion
+        metadata = response.result(timeout=60)
+        chunks = metadata.state_dict_metadata["model.7.0.proj.weight"].chunks
+        self.assertEqual(
+            sorted((tuple(c.offsets), tuple(c.sizes)) for c in chunks),
+            [((i,), (1,)) for i in range(2 * world_size)],
+        )
+
+        # Each rank independently reloads the full tensors as a single reader.
+        target = {
+            "proj.weight": torch.full((2 * world_size,), -1),
+            "bias": torch.full((world_size,), -1),
+        }
+        dcp.load({"model": {7: [target]}}, checkpoint_id=self.temp_dir, no_dist=True)
+        self.assertEqual(target["proj.weight"], torch.arange(2 * world_size))
+        self.assertEqual(target["bias"], 100 + torch.arange(world_size))
 
 
 class TestTensorPropertiesStrides(TestCase):
