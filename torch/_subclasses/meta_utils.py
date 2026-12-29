@@ -203,13 +203,18 @@ def is_sparse_coo(t: object) -> TypeGuard[torch.Tensor]:
     return isinstance(t, torch.Tensor) and t.layout is torch.sparse_coo
 
 
-def is_sparse_compressed_layout(layout: torch.layout) -> bool:
-    return layout in {
+_SPARSE_COMPRESSED_LAYOUTS = frozenset(
+    {
         torch.sparse_csr,
         torch.sparse_csc,
         torch.sparse_bsr,
         torch.sparse_bsc,
     }
+)
+
+
+def is_sparse_compressed_layout(layout: torch.layout) -> bool:
+    return layout in _SPARSE_COMPRESSED_LAYOUTS
 
 
 # TypeGuard (not TypeIs): False does not imply !torch.Tensor
@@ -269,6 +274,7 @@ class MetaTensorDescriber:
         # Storage -> int
         self.lookup_storage = WeakIdKeyDictionary()
         self.copy_data = copy_data
+        self.check_tensor: Callable[[torch.Tensor], None] | None = None
         self.traced_tensors: set[int] = set()
         self.traced_storages: set[int] = set()
 
@@ -309,6 +315,8 @@ class MetaTensorDescriber:
     def describe_tensor(
         self, t: torch.Tensor, *, recurse: bool = True, trace: bool = False
     ) -> MetaTensorDesc[Any]:
+        if self.check_tensor is not None:
+            self.check_tensor(t)
         data = _unwrap_python_functional_tensor(t) if self.copy_data else None
         is_leaf = safe_is_leaf(t)
         is_view = t._is_view()
@@ -439,8 +447,10 @@ class MetaTensorDescriber:
             # python test/dynamo/test_subclasses.py -k test_user_overridden_property_unsupported
             # Actually, this means that we have a little bit of a problem
             # here, which is that there is some sensitivity to how exactly an
-            # access is done if you have a __torch_function__ subclass.  Maybe
-            # should disable torch function before doing accesses?
+            # access is done if you have a __torch_function__ subclass.
+            # FakeTensorConverter.from_real_tensor disables subclass
+            # __torch_function__ around this call (gh-205666). Other callers,
+            # such as torch/fx/_graph_pickler.py, leave it enabled.
             ndim=t.dim(),
             dtype=t.dtype,
             is_sparse=is_sparse,
@@ -1097,8 +1107,8 @@ class MetaConverter(Generic[_TensorT]):
         symbolic_context: SymbolicContext | None,
     ) -> _TensorT:
         from torch._subclasses.fake_tensor import (
-            FakeTensor,
             is_fake_tensor,
+            is_python_fake_tensor,
             maybe_get_fake_mode,
             maybe_get_real_tensor,
             maybe_set_fake_device,
@@ -2341,7 +2351,7 @@ class MetaConverter(Generic[_TensorT]):
             # See Note: [Creating symbolic nested int]
             if t.nested_int is not None:
                 # pyrefly: ignore [unbound-name]
-                if not isinstance(r, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+                if not is_python_fake_tensor(r):
                     raise RuntimeError(
                         "Symbolic nested ints require a Python FakeTensor"
                     )
