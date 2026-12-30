@@ -111,7 +111,7 @@ def _reduce_event(event):
 
 
 def rebuild_tensor(cls, storage, metadata):
-    storage_offset, size, stride, requires_grad = metadata
+    storage_offset, size, stride, requires_grad = metadata[:4]
     t = torch._utils._rebuild_tensor(storage, storage_offset, size, stride)
     if cls == torch.nn.parameter.Parameter:
         # we have to pass requires_grad into constructor, rather than set it as an
@@ -120,6 +120,13 @@ def rebuild_tensor(cls, storage, metadata):
         t = torch.nn.parameter.Parameter(t, requires_grad=requires_grad)
     else:
         t.requires_grad = requires_grad
+    if len(metadata) == 5:
+        (
+            t.global_shape,
+            t.global_offsets,
+            t.local_offsets,
+            t.local_sizes,
+        ) = metadata[4]
     return t
 
 
@@ -399,6 +406,8 @@ def reduce_tensor(tensor):
             ),
         )
 
+    from torch.distributed.checkpoint.protocol import _is_checkpointable_tensor
+
     # _backward_hooks purposely omitted here, see Note [Don't serialize hooks]
     metadata = (
         tensor.storage_offset(),
@@ -406,6 +415,15 @@ def reduce_tensor(tensor):
         tensor.stride(),
         tensor.requires_grad,
     )
+    if _is_checkpointable_tensor(tensor):
+        metadata += (
+            (
+                tensor.global_shape,
+                tensor.global_offsets,
+                tensor.local_offsets,
+                tensor.local_sizes,
+            ),
+        )
     return (rebuild_tensor, (type(tensor), storage, metadata))
 
 

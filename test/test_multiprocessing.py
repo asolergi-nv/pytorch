@@ -724,6 +724,31 @@ class TestMultiprocessingAutogradFork(TestCase):
 class TestMultiprocessing(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_checkpointable_tensor_sharing(self):
+        param = Parameter(torch.arange(6.0)[1:5])
+        param.global_shape = (8,)
+        param.global_offsets = ((2,), (6,))
+        param.local_offsets = ((1,), (3,))
+        param.local_sizes = ((1,), (1,))
+        # The layout belongs to the parameter, even when another view shares its storage.
+        plain = param.detach()
+
+        reader, writer = mp.Pipe(duplex=False)
+        with reader, writer:
+            writer.send((param, plain))
+            restored, view = reader.recv()
+
+        self.assertIsInstance(restored, Parameter)
+        self.assertEqual(restored, param)
+        self.assertEqual(restored.requires_grad, param.requires_grad)
+        self.assertEqual(restored.storage_offset(), param.storage_offset())
+        self.assertEqual(restored.global_shape, param.global_shape)
+        self.assertEqual(restored.global_offsets, param.global_offsets)
+        self.assertEqual(restored.local_offsets, param.local_offsets)
+        self.assertEqual(restored.local_sizes, param.local_sizes)
+        self.assertEqual(restored.data_ptr(), view.data_ptr())
+        self.assertFalse(hasattr(view, "global_shape"))
+
     def test_spawn_child_keyboard_interrupt(self):
         # A child interrupted while the parent lives must be reported as a
         # failure, not exit 0 and be mistaken for success.

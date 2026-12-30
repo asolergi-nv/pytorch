@@ -4,15 +4,12 @@ import faulthandler
 import gc
 import logging
 import os
-from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
-from multiprocessing.reduction import ForkingPickler
 from typing import Any
 from uuid import uuid4
 
-import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed import PrefixStore, TCPStore
@@ -20,15 +17,10 @@ from torch.distributed.checkpoint._async_executor import _AsyncCheckpointExecuto
 from torch.distributed.checkpoint.logger import _dcp_method_logger, _init_logger
 from torch.distributed.checkpoint.metadata import Metadata, STATE_DICT_TYPE
 from torch.distributed.checkpoint.planner import SavePlanner
-from torch.distributed.checkpoint.protocol import (
-    _CheckpointableTensorLayout,
-    _copy_checkpointable_tensor_metadata,
-)
 from torch.distributed.checkpoint.storage import StorageWriter
 from torch.distributed.checkpoint.utils import _DistWrapper
 from torch.distributed.elastic.agent.server.api import _get_fq_hostname
 from torch.distributed.elastic.utils.distributed import get_free_port
-from torch.multiprocessing.reductions import reduce_tensor
 
 
 logger = logging.getLogger()
@@ -49,36 +41,6 @@ class _CheckpointRequestIdentifier:
     def __init__(self, checkpoint_id: str | os.PathLike | None):
         self.checkpoint_id = checkpoint_id
         self.uuid = str(uuid4())
-
-
-def _rebuild_checkpoint_tensor(
-    rebuild: Callable[..., torch.Tensor],
-    args: tuple[Any, ...],
-    layout: _CheckpointableTensorLayout,
-) -> torch.Tensor:
-    tensor = rebuild(*args)
-    _copy_checkpointable_tensor_metadata(layout, tensor)
-    return tensor
-
-
-def _reduce_checkpoint_tensor(
-    tensor: torch.Tensor,
-) -> tuple[Callable[..., torch.Tensor], tuple[Any, ...]]:
-    # Keep multiprocessing's storage sharing and preserve the layout of this view.
-    rebuild, args = reduce_tensor(tensor)
-    layout = _CheckpointableTensorLayout.from_tensor(tensor)
-    if layout is None:
-        return rebuild, args
-    return _rebuild_checkpoint_tensor, (rebuild, args, layout)
-
-
-class _CheckpointPickler(ForkingPickler):
-    """Keep checkpoint layouts on the DCP pipe without changing global reducers."""
-
-    def __init__(self, *args: Any) -> None:
-        super().__init__(*args)
-        self.dispatch_table[torch.Tensor] = _reduce_checkpoint_tensor
-        self.dispatch_table[torch.nn.Parameter] = _reduce_checkpoint_tensor
 
 
 @dataclass
@@ -188,7 +150,7 @@ class _AsyncCheckpointProcess:
                     self._save_process.terminate()
 
     def _send(self, data: Any) -> None:
-        self._process_pipe.send_bytes(_CheckpointPickler.dumps(data))
+        self._process_pipe.send(data)
 
     def _wait_for_response(self, timeout: float | None = None) -> Any:
         if not self._save_process.is_alive():
