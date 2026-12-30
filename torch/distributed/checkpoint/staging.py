@@ -320,9 +320,12 @@ class BlockingAsyncStager(AsyncStager):
         if _is_checkpointable_tensor(src):
             _copy_checkpointable_tensor_metadata(src, dst)
         elif self.cache_staged_state_dict and _is_checkpointable_tensor(dst):
-            # Both tensors can be plain torch.Tensor, so the DTensor and
-            # ShardedTensor type checks miss this cached layout.
-            del dst.global_shape, dst.global_offsets, dst.local_offsets, dst.local_sizes
+            # Missing shard metadata could cause DCP to save a local shard
+            # as the entire tensor.
+            raise AssertionError(
+                "Expected a CheckpointableTensor when reusing a cached "
+                "CheckpointableTensor."
+            )
         return src
 
     def stage(self, state_dict: STATE_DICT_TYPE) -> STATE_DICT_TYPE:

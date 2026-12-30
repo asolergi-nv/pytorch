@@ -245,9 +245,13 @@ class TestStateDictStager(TestCase):
         self.assertEqual(weight.global_offsets, ((0,), (4,)))
         updated = stager.stage({"weight": tensor})["weight"]
         self.assertEqual(updated.global_offsets, tensor.global_offsets)
-        plain = stager.stage({"weight": torch.ones_like(tensor)})["weight"]
-        self.assertNotIsInstance(plain, CheckpointableTensor)
-        self.assertEqual(plain, torch.ones_like(tensor))
+
+        # Reject missing metadata before overwriting the cached shard.
+        with self.assertRaisesRegex(AssertionError, "Expected a CheckpointableTensor"):
+            stager.stage({"weight": torch.ones_like(tensor)})
+        self.assertEqual(updated, tensor)
+        self.assertIsInstance(updated, CheckpointableTensor)
+        self.assertEqual(updated.global_offsets, tensor.global_offsets)
 
     @unittest.skipIf(not HAS_ACCELERATOR, "No accelerator")
     def test_views(self):
