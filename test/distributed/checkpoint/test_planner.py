@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
+from contextlib import closing
 from unittest.mock import patch
 
 import torch
@@ -50,6 +51,7 @@ from torch.distributed.checkpoint.planner_helpers import (
 )
 from torch.distributed.checkpoint.staging import (
     _ReplicationStager,
+    BlockingAsyncStager,
     DefaultStager,
     StagingOptions,
 )
@@ -57,9 +59,10 @@ from torch.distributed.checkpoint.state_dict_saver import (
     AsyncCheckpointerType,
     AsyncSaveResponse,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
-    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
@@ -114,7 +117,6 @@ def create_sharded_tensor(rank, world_size, shards_per_rank, shard_size=8):
     )
 
 
-@instantiate_parametrized_tests
 class TestCheckpointableTensorDistributed(DTensorTestBase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -179,48 +181,65 @@ class TestCheckpointableTensorDistributed(DTensorTestBase):
         self.assertEqual(((start,),), loaded.global_offsets)
         self.assertEqual(expected, loaded)
 
+
+class TestCheckpointableTensorAsyncSave(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @property
+    def world_size(self) -> int:
+        return 4 if self.device_type == "cpu" else 2
+
     @parametrize("stager_type", ["blocking", "default", "replication"])
-    @with_comms
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    @with_comms(backend="gloo")
     @with_temp_dir
-    def test_process_async_save_reshard(self, stager_type):
+    def test_process_async_save_reshard(self, device, stager_type):
         rank, world_size = self.rank, self.world_size
-        # The two views share storage but describe different global tensors.
-        bucket = torch.tensor([-1, rank, -1, world_size + rank, 100 + rank])
-        weight, bias = bucket[:4], bucket[4:]
+        device_type = torch.device(device).type
+        # Gloo coordinates the save without selecting a device for each rank.
+        if device_type != "cpu":
+            torch.accelerator.set_device_index(rank)
+
+        # The weight and bias share a buffer. Only the weight has padding.
+        bucket = torch.tensor(
+            [rank, -1, world_size + rank, 100 + rank],
+            dtype=torch.float32,
+            device=device_type,
+        )
+        weight, bias = bucket[:3], bucket[3:]
         weight.global_shape = (2 * world_size,)
         weight.global_offsets = ((rank,), (world_size + rank,))
-        weight.local_offsets = ((1,), (3,))
+        weight.local_offsets = ((0,), (2,))
         weight.local_sizes = ((1,), (1,))
         bias.global_shape = (world_size,)
         bias.global_offsets = ((rank,),)
         bias.local_offsets = ((0,),)
         bias.local_sizes = ((1,),)
-        state = {"model": {7: [{"proj.weight": weight, "bias": bias}]}}
 
-        stager = None
-        if stager_type == "replication":
-            stager = _ReplicationStager(dist.group.WORLD, storage_dir=self.temp_dir)
+        if stager_type == "blocking":
+            stager = BlockingAsyncStager()
         elif stager_type == "default":
             stager = DefaultStager(
                 StagingOptions(
-                    use_pinned_memory=False,
-                    use_shared_memory=True,
-                    use_async_staging=True,
-                    use_non_blocking_copy=False,
+                    use_pinned_memory=device_type == "cuda",
+                    use_non_blocking_copy=device_type != "cpu",
                 )
             )
-        if stager is not None:
-            self.addCleanup(stager.close)
-        response = dcp.async_save(
-            state,
-            storage_writer=dcp.FileSystemWriter(self.temp_dir),
-            async_checkpointer_type=AsyncCheckpointerType.PROCESS,
-            async_stager=stager,
-        )
-        if isinstance(response, AsyncSaveResponse):
-            response = response.upload_completion
-        metadata = response.result(timeout=60)
-        chunks = metadata.state_dict_metadata["model.7.0.proj.weight"].chunks
+        else:
+            stager = _ReplicationStager(dist.group.WORLD, storage_dir=self.temp_dir)
+
+        with closing(stager):
+            response = dcp.async_save(
+                {"weight": weight, "bias": bias},
+                checkpoint_id=self.temp_dir,
+                async_checkpointer_type=AsyncCheckpointerType.PROCESS,
+                async_stager=stager,
+            )
+            if isinstance(response, AsyncSaveResponse):
+                response = response.upload_completion
+            metadata = response.result(timeout=60)
+
+        chunks = metadata.state_dict_metadata["weight"].chunks
         self.assertEqual(
             sorted((tuple(c.offsets), tuple(c.sizes)) for c in chunks),
             [((i,), (1,)) for i in range(2 * world_size)],
@@ -228,12 +247,13 @@ class TestCheckpointableTensorDistributed(DTensorTestBase):
 
         # Each rank independently reloads the full tensors as a single reader.
         target = {
-            "proj.weight": torch.full((2 * world_size,), -1),
-            "bias": torch.full((world_size,), -1),
+            "weight": weight.new_full((2 * world_size,), -1),
+            "bias": bias.new_full((world_size,), -1),
         }
-        dcp.load({"model": {7: [target]}}, checkpoint_id=self.temp_dir, no_dist=True)
-        self.assertEqual(target["proj.weight"], torch.arange(2 * world_size))
-        self.assertEqual(target["bias"], 100 + torch.arange(world_size))
+        dcp.load(target, checkpoint_id=self.temp_dir, no_dist=True)
+        expected = torch.arange(2 * world_size, dtype=weight.dtype, device=device_type)
+        self.assertEqual(target["weight"], expected)
+        self.assertEqual(target["bias"], 100 + expected[:world_size])
 
 
 class TestTensorPropertiesStrides(TestCase):
@@ -895,6 +915,11 @@ class TestLoadPlanner(TestCase):
         )
 
         self.assertEqual(planner.metadata.version, CURRENT_DCP_VERSION)
+
+
+instantiate_device_type_tests(
+    TestCheckpointableTensorAsyncSave, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":

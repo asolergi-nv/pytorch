@@ -29,12 +29,17 @@ from torch.distributed.checkpoint.staging import (
 from torch.distributed.checkpoint.state_dict_saver import async_save
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DeviceMesh, distribute_tensor
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import (
     HAS_ACCELERATOR,
     requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -223,36 +228,45 @@ class FrozenDataClass:
     value: int = 100
 
 
-class TestStateDictStager(TestCase):
-    def test_blocking_stager_checkpointable_tensor(self):
-        tensor = torch.arange(4)
+class TestCheckpointableTensorStaging(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator  # The cached stager allocates pinned CPU memory.
+    def test_blocking_stager_checkpointable_tensor(self, device):
+        stager = BlockingAsyncStager(cache_staged_state_dict=True)
+        tensor = torch.arange(4, device=device)
         tensor.global_shape = (8,)
-        tensor.global_offsets = ((0,), (4,))
-        tensor.local_offsets = ((1,), (3,))
-        tensor.local_sizes = ((1,), (1,))
-        staged = BlockingAsyncStager().stage({"weight": tensor})
-        weight = staged["weight"]
+        tensor.global_offsets = ((0,),)
+        tensor.local_offsets = ((0,),)
+        tensor.local_sizes = ((4,),)
+
+        weight = stager.stage({"weight": tensor})["weight"]
+        self.assertEqual(weight.device.type, "cpu")
+        self.assertEqual(weight, tensor.cpu())
         self.assertIsInstance(weight, CheckpointableTensor)
         self.assertEqual(weight.global_shape, tensor.global_shape)
         self.assertEqual(weight.global_offsets, tensor.global_offsets)
         self.assertEqual(weight.local_offsets, tensor.local_offsets)
         self.assertEqual(weight.local_sizes, tensor.local_sizes)
 
-        # Reuse the CPU buffer without requiring a pinned allocator.
-        stager = BlockingAsyncStager(cache_staged_state_dict=True)
-        stager.state_dict_cache = staged
-        tensor.global_offsets = ((2,), (6,))
-        self.assertEqual(weight.global_offsets, ((0,), (4,)))
+        # Reuse the same CPU buffer for a different shard.
+        buffer_ptr = weight.data_ptr()
+        tensor.add_(4)
+        tensor.global_offsets = ((4,),)
         updated = stager.stage({"weight": tensor})["weight"]
+        self.assertEqual(updated.data_ptr(), buffer_ptr)
+        self.assertEqual(updated, tensor.cpu())
         self.assertEqual(updated.global_offsets, tensor.global_offsets)
 
         # Reject missing metadata before overwriting the cached shard.
         with self.assertRaisesRegex(AssertionError, "Expected a CheckpointableTensor"):
             stager.stage({"weight": torch.ones_like(tensor)})
-        self.assertEqual(updated, tensor)
+        self.assertEqual(updated, tensor.cpu())
         self.assertIsInstance(updated, CheckpointableTensor)
         self.assertEqual(updated.global_offsets, tensor.global_offsets)
 
+
+class TestStateDictStager(TestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "No accelerator")
     def test_views(self):
         test_configs = [
@@ -1566,6 +1580,11 @@ class TestReplicationStager(DTensorContinuousTestBase):
 
             # Clean up
             stager.close()
+
+
+instantiate_device_type_tests(
+    TestCheckpointableTensorStaging, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
