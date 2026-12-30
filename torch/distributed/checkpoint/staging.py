@@ -320,7 +320,8 @@ class BlockingAsyncStager(AsyncStager):
         if _is_checkpointable_tensor(src):
             _copy_checkpointable_tensor_metadata(src, dst)
         elif self.cache_staged_state_dict and _is_checkpointable_tensor(dst):
-            # A reused buffer may have held a shard on the previous save.
+            # Both tensors can be plain torch.Tensor, so the DTensor and
+            # ShardedTensor type checks miss this cached layout.
             del dst.global_shape, dst.global_offsets, dst.local_offsets, dst.local_sizes
         return src
 

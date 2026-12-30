@@ -2,7 +2,6 @@
 # mypy: allow-untyped-defs
 import faulthandler
 import gc
-import io
 import logging
 import os
 from collections.abc import Callable
@@ -71,6 +70,15 @@ def _reduce_checkpoint_tensor(
     if layout is None:
         return rebuild, args
     return _rebuild_checkpoint_tensor, (rebuild, args, layout)
+
+
+class _CheckpointPickler(ForkingPickler):
+    """Keep checkpoint layouts on the DCP pipe without changing global reducers."""
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.dispatch_table[torch.Tensor] = _reduce_checkpoint_tensor
+        self.dispatch_table[torch.nn.Parameter] = _reduce_checkpoint_tensor
 
 
 @dataclass
@@ -180,14 +188,7 @@ class _AsyncCheckpointProcess:
                     self._save_process.terminate()
 
     def _send(self, data: Any) -> None:
-        # Scope these reducers to this message. Registering them globally would
-        # change how unrelated multiprocessing users send tensors.
-        buffer = io.BytesIO()
-        pickler = ForkingPickler(buffer)
-        pickler.dispatch_table[torch.Tensor] = _reduce_checkpoint_tensor
-        pickler.dispatch_table[torch.nn.Parameter] = _reduce_checkpoint_tensor
-        pickler.dump(data)
-        self._process_pipe.send_bytes(buffer.getbuffer())
+        self._process_pipe.send_bytes(_CheckpointPickler.dumps(data))
 
     def _wait_for_response(self, timeout: float | None = None) -> Any:
         if not self._save_process.is_alive():

@@ -379,9 +379,9 @@ def _copy_state_dict(
 
     return _iterate_state_dict(
         state_dict,
-        _identity_func,
-        _identity_func,
-        tensor_func,
+        sharded_tensor_func=_identity_func,
+        dtensor_func=_identity_func,
+        tensor_func=tensor_func,
         pg=None,
         device=None,
         cpu_offload=False,
