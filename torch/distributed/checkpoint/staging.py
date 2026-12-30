@@ -14,6 +14,10 @@ from torch.distributed._state_dict_utils import _copy_state_dict, _create_cpu_st
 from torch.distributed.checkpoint._pg_transport import PGTransport
 from torch.distributed.checkpoint._state_dict_stager import StateDictStager
 from torch.distributed.checkpoint.metadata import STATE_DICT_TYPE
+from torch.distributed.checkpoint.protocol import (
+    _copy_checkpointable_tensor_metadata,
+    _is_checkpointable_tensor,
+)
 
 
 __all__ = ["AsyncStager", "BlockingAsyncStager", "DefaultStager", "StagingOptions"]
@@ -80,6 +84,10 @@ class AsyncStager(Protocol):
         """
         Returns a "staged" copy of `state_dict`. The expectation of the staged copy is that it is
         inoculated from any updates incurred after the stage call is complete.
+
+        For a ``CheckpointableTensor``, preserve ``global_shape``, ``global_offsets``,
+        ``local_offsets`` and ``local_sizes`` on the staged tensor. If staging
+        changes shard ownership or rearranges values, describe the resulting layout.
         """
         raise NotImplementedError(
             f"{self.__class__.__name__} must implement stage method"
@@ -193,14 +201,6 @@ class DefaultStager(AsyncStager):
 
         self._staging_future: Future[STATE_DICT_TYPE] | None = None
 
-    @property
-    def _preserves_checkpointable_tensor_layouts(self) -> bool:
-        # The built-in tensor offloader copies tensor attributes along with storage.
-        return (
-            type(self) is DefaultStager
-            and type(self._state_dict_stager) is StateDictStager
-        )
-
     def stage(
         self,
         state_dict: STATE_DICT_TYPE,
@@ -310,6 +310,13 @@ class BlockingAsyncStager(AsyncStager):
         self.type_check = type_check
         self.state_dict_cache: STATE_DICT_TYPE | None = None
 
+    def _copy_tensor_metadata(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+        if _is_checkpointable_tensor(src):
+            _copy_checkpointable_tensor_metadata(src, dst)
+        elif self.cache_staged_state_dict and _is_checkpointable_tensor(dst):
+            # A reused buffer may have held a shard on the previous save.
+            del dst.global_shape, dst.global_offsets, dst.local_offsets, dst.local_sizes
+
     def stage(self, state_dict: STATE_DICT_TYPE) -> STATE_DICT_TYPE:
         """
         Returns a copy of `state_dict` on the CPU.
@@ -317,12 +324,21 @@ class BlockingAsyncStager(AsyncStager):
 
         if not self.cache_staged_state_dict:
             staged_state_dict = _create_cpu_state_dict(state_dict)
-            _copy_state_dict(state_dict, staged_state_dict, type_check=self.type_check)
+            _copy_state_dict(
+                state_dict,
+                staged_state_dict,
+                type_check=self.type_check,
+                copy_tensor_metadata=self._copy_tensor_metadata,
+            )
             return staged_state_dict
 
         if self.state_dict_cache is None:
             self.state_dict_cache = _create_cpu_state_dict(state_dict, pin_memory=True)
-        return _copy_state_dict(state_dict, self.state_dict_cache)
+        return _copy_state_dict(
+            state_dict,
+            self.state_dict_cache,
+            copy_tensor_metadata=self._copy_tensor_metadata,
+        )
 
     def synchronize_staging(self) -> None:
         """
@@ -348,8 +364,6 @@ class _ReplicationStager(AsyncStager):
     """
 
     _synchronize_after_execute: bool = False
-    # PGTransport returns the sending rank's shard coordinates.
-    _preserves_checkpointable_tensor_layouts = True
 
     def __init__(
         self,

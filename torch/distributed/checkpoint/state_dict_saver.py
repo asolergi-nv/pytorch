@@ -265,8 +265,8 @@ def async_save(
             ``AsyncStager`` and ``async_stager`` is not provided, ``storage_writer``
             will be used for staging. User-provided stagers remain owned by the
             caller and should be closed after the last checkpoint is saved.
-            A stager that changes shard ownership or moves values within a
-            ``CheckpointableTensor`` must describe the new layout on its output.
+            Stagers must preserve the layout of each ``CheckpointableTensor``
+            and update its attributes if staging changes the layout.
         no_dist (bool):
             If ``True``, this function will assume the intent is to save
             a checkpoint on a single rank/process.
@@ -340,20 +340,14 @@ def async_save(
         if owned_async_stager is not None:
             stack.callback(maybe_close_owned_async_stager)
 
-        upload_executor: _AsyncCheckpointExecutor
-        if async_checkpointer_type == AsyncCheckpointerType.PROCESS:
-            # Value-only CPU copies need a snapshot of the source coordinates.
-            # Otherwise the upload thread can read the layout from staged tensors.
-            preserves_layouts = getattr(
-                async_stager, "_preserves_checkpointable_tensor_layouts", False
-            )
-            upload_executor = _ProcessBasedAsyncCheckpointExecutor(
-                None if preserves_layouts else state_dict
-            )
-        else:
-            upload_executor = _ThreadBasedAsyncCheckpointExecutor()
-
         staging_future_or_state_dict = stage_state_dict()
+
+        upload_executor: _AsyncCheckpointExecutor = (
+            _ProcessBasedAsyncCheckpointExecutor()
+            if async_checkpointer_type == AsyncCheckpointerType.PROCESS
+            else _ThreadBasedAsyncCheckpointExecutor()
+        )
+
         upload_future: Future = upload_executor.execute_save(
             staging_future_or_state_dict,
             checkpoint_id=checkpoint_id,

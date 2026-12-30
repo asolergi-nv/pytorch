@@ -344,6 +344,8 @@ def _copy_state_dict(
     copy_state_dict: dict[str, Any],
     non_blocking: bool = False,
     type_check: bool = True,
+    *,
+    copy_tensor_metadata: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
 ) -> dict[str, Any]:
     """
     Copies all tensors in a given state dict into a different state_dict with the
@@ -368,16 +370,28 @@ def _copy_state_dict(
         type_check (bool): check if the instance data type is a supported type
             that can be saved by DCP. The current supported data types are
             torch.Tensor, DTensor, int, float, str, list, dict, None.
+        copy_tensor_metadata: Optional callback to copy attributes from a plain
+            tensor to its destination in the same traversal as the data copy.
 
     Returns:
         State Dict copy
     """
 
+    def tensor_func(
+        obj: torch.Tensor,
+        pg: dist.ProcessGroup | None,
+        device: torch.device | None,
+        companion_obj: torch.Tensor,
+    ) -> torch.Tensor:
+        if copy_tensor_metadata is not None:
+            copy_tensor_metadata(obj, companion_obj)
+        return obj
+
     return _iterate_state_dict(
         state_dict,
         _identity_func,
         _identity_func,
-        _identity_func,
+        tensor_func,
         pg=None,
         device=None,
         cpu_offload=False,

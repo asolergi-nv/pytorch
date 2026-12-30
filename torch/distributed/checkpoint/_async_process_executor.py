@@ -52,7 +52,6 @@ class _CheckpointRequestIdentifier:
 
 def _iter_tensor_layouts(
     value: Any,
-    fallback: dict[OBJ_PATH, _CheckpointableTensorLayout] | None = None,
     path: OBJ_PATH = (),
     ancestors: tuple[int, ...] = (),
 ) -> Iterator[tuple[OBJ_PATH, _CheckpointableTensorLayout]]:
@@ -64,8 +63,6 @@ def _iter_tensor_layouts(
     else:
         if isinstance(value, torch.Tensor):
             layout = _CheckpointableTensorLayout.from_tensor(value)
-            if layout is None and fallback:
-                layout = fallback.get(path)
             if layout is not None:
                 yield path, layout
         return
@@ -75,7 +72,7 @@ def _iter_tensor_layouts(
         return
     ancestors = (*ancestors, id(value))
     for key, child in children:
-        yield from _iter_tensor_layouts(child, fallback, (*path, key), ancestors)
+        yield from _iter_tensor_layouts(child, (*path, key), ancestors)
 
 
 @dataclass
@@ -414,16 +411,11 @@ _CHECKPOINT_PROCESS: _AsyncCheckpointProcess | None = None
 
 
 class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
-    def __init__(self, state_dict: STATE_DICT_TYPE | None = None) -> None:
+    def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1)
-        # Some stagers copy only tensor values. Capture the original layouts
-        # without keeping references to the training tensors.
-        self._tensor_layouts = (
-            dict(_iter_tensor_layouts(state_dict)) if state_dict is not None else None
-        )
 
+    @staticmethod
     def _execute_save_impl(
-        self,
         *,
         pg_init_info: _ProcessGroupInitInfo | None,
         staging_future_or_state_dict: Future[STATE_DICT_TYPE] | STATE_DICT_TYPE,
@@ -464,9 +456,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         )
         return _CHECKPOINT_PROCESS.save(
             staged_state_dict=staged_state_dict,
-            tensor_layouts=dict(
-                _iter_tensor_layouts(staged_state_dict, self._tensor_layouts)
-            ),
+            tensor_layouts=dict(_iter_tensor_layouts(staged_state_dict)),
             checkpoint_id=checkpoint_id,
             storage_writer=storage_writer,
             planner=planner,
