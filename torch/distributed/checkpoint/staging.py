@@ -310,12 +310,19 @@ class BlockingAsyncStager(AsyncStager):
         self.type_check = type_check
         self.state_dict_cache: STATE_DICT_TYPE | None = None
 
-    def _copy_tensor_metadata(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+    def _stage_tensor(
+        self,
+        src: torch.Tensor,
+        _pg: ProcessGroup | None,
+        _device: torch.device | None,
+        dst: torch.Tensor,
+    ) -> torch.Tensor:
         if _is_checkpointable_tensor(src):
             _copy_checkpointable_tensor_metadata(src, dst)
         elif self.cache_staged_state_dict and _is_checkpointable_tensor(dst):
             # A reused buffer may have held a shard on the previous save.
             del dst.global_shape, dst.global_offsets, dst.local_offsets, dst.local_sizes
+        return src
 
     def stage(self, state_dict: STATE_DICT_TYPE) -> STATE_DICT_TYPE:
         """
@@ -328,7 +335,7 @@ class BlockingAsyncStager(AsyncStager):
                 state_dict,
                 staged_state_dict,
                 type_check=self.type_check,
-                copy_tensor_metadata=self._copy_tensor_metadata,
+                tensor_func=self._stage_tensor,
             )
             return staged_state_dict
 
@@ -337,7 +344,7 @@ class BlockingAsyncStager(AsyncStager):
         return _copy_state_dict(
             state_dict,
             self.state_dict_cache,
-            copy_tensor_metadata=self._copy_tensor_metadata,
+            tensor_func=self._stage_tensor,
         )
 
     def synchronize_staging(self) -> None:

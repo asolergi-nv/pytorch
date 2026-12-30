@@ -1,9 +1,11 @@
 # Owner(s): ["oncall: distributed checkpointing"]
 
 import faulthandler
+import io
 import os
 import signal
 import sys
+from multiprocessing.reduction import ForkingPickler
 from unittest.mock import Mock, patch
 
 import torch
@@ -236,6 +238,35 @@ class TestAsyncProcessExecutorPrefixStore(TestCase):
             async_process_executor._CHECKPOINT_PROCESS = None
             if dist.is_initialized():
                 dist.destroy_process_group()
+
+
+class TestAsyncProcessSerialization(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_checkpoint_reducers_are_local_to_the_pipe(self) -> None:
+        param = torch.nn.Parameter(torch.arange(4.0))
+        param.global_shape = (8,)
+        param.global_offsets = ((4,),)
+        param.local_offsets = ((0,),)
+        param.local_sizes = ((4,),)
+        plain = param.detach()
+
+        before = ForkingPickler(io.BytesIO()).dispatch_table
+        process = _AsyncCheckpointProcess.__new__(_AsyncCheckpointProcess)
+        process._save_process = Mock()
+        process._save_process.is_alive.return_value = False
+        reader, process._process_pipe = torch.multiprocessing.Pipe(duplex=False)
+        with reader, process._process_pipe:
+            process._send((param, plain))
+            restored, view = reader.recv()
+
+        self.assertIsInstance(restored, torch.nn.Parameter)
+        self.assertEqual(restored.global_offsets, param.global_offsets)
+        self.assertFalse(hasattr(view, "global_offsets"))
+        self.assertEqual(restored.data_ptr(), view.data_ptr())
+        after = ForkingPickler(io.BytesIO()).dispatch_table
+        for cls in (torch.Tensor, torch.nn.Parameter):
+            self.assertIs(after[cls], before[cls])
 
 
 class TestAsyncProcessDiagnostics(TestCase):
