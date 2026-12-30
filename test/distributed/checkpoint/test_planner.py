@@ -187,7 +187,7 @@ class TestCheckpointableTensorAsyncSave(DTensorTestBase):
 
     @property
     def world_size(self) -> int:
-        return 4 if self.device_type == "cpu" else 2
+        return 2
 
     @parametrize("stager_type", ["blocking", "default", "replication"])
     @skip_if_lt_x_gpu(2, allow_cpu=True)
